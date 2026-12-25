@@ -1,0 +1,1752 @@
+const root = document.documentElement
+root.lang = localStorage.getItem('lang') === 'en' ? 'en' : 'tr'
+const compactScreen = matchMedia('(max-width: 900px)')
+root.dataset.theme = localStorage.getItem('theme') === 'dark' ? 'dark' : 'light'
+
+const blank = () => ({
+  name: '',
+  keywords: '',
+  media_id: '',
+  opening: '',
+  button: '',
+  followup: '',
+  active: true,
+  options: {
+    trigger: 'comment',
+    exclude: '',
+    any: false,
+    next: 0,
+    replies: '',
+    gate: '',
+    fail_open: true,
+    repeat_hours: 0,
+    retry: '',
+    alternate: '',
+    choice: '',
+    answer: '',
+    email: '',
+    tag: '',
+    track: false,
+    delay: 0,
+    minutes: 0,
+    reminder: '',
+  },
+})
+function panel() {
+  // Keep expiring CDN URLs in this tab only. Scrolling past a row doesn't need a Graph call.
+  const pendingPhotos = new Set()
+  const photoTimes = new Map()
+  let fetchingPhotos = 0
+  let photoCooldown = 0
+  return {
+    lang: root.lang,
+    theme: root.dataset.theme,
+    collapsed: localStorage.getItem('compact') === 'yes',
+    mobile: compactScreen.matches,
+    drawer: false,
+    templatesOpen: false,
+    serviceView: 'all',
+    pictures: {},
+    bootError: false,
+    retryView: null,
+    reveal: false,
+    range: 7,
+    search: '',
+    ruleFilter: 'all',
+    logFilter: 'all',
+    get menu() {
+      return [
+        ['home', 'grid', this.t('Genel bakış', 'Overview')],
+        ['rules', 'bolt', this.t('Otomasyonlar', 'Automations')],
+        ['inbox', 'chat', this.t('Gelen kutusu', 'Inbox')],
+        ['logs', 'history', this.t('Mesaj geçmişi', 'Message history')],
+        ['setup', 'instagram', this.t('Instagram kurulumu', 'Instagram setup')],
+        ['services', 'sliders', this.t('Entegrasyonlar', 'Integrations')],
+        ['system', 'lock', this.t('Sistem ve bakım', 'System health')],
+        ['mcp', 'plug', this.t('AI’a bağla (MCP)', 'Connect AI (MCP)')],
+      ]
+    },
+    services: { hook: { events: [] }, telegram: {}, ai: {} },
+    aiSaved: {},
+    models: [],
+    modelStatus: '',
+    manualModel: false,
+    modelRequest: 0,
+    modelTimer: null,
+    async loadServices() {
+      this.resetModels()
+      this.services = await this.api('services')
+      this.aiSaved = { ...this.services.ai }
+      if (this.services.ai.hasKey) this.loadModels()
+    },
+    resetModels() {
+      clearTimeout(this.modelTimer)
+      this.modelRequest++
+      this.models = []
+      this.modelStatus = ''
+      this.manualModel = false
+    },
+    changeProvider(provider) {
+      this.resetModels()
+      const saved = this.aiSaved.provider === provider
+      Object.assign(this.services.ai, {
+        provider,
+        key: '',
+        model: saved ? this.aiSaved.model : '',
+        hasKey: saved && this.aiSaved.hasKey,
+      })
+      if (this.services.ai.hasKey) this.loadModels()
+    },
+    changeKey(value) {
+      this.resetModels()
+      const ai = this.services.ai
+      ai.key = value
+      ai.model = !value.trim() && ai.hasKey ? this.aiSaved.model : ''
+      if (this.canList) this.modelTimer = setTimeout(() => this.loadModels(), 700)
+    },
+    get canList() {
+      const ai = this.services.ai
+      return ai.key?.trim() ? true : !!ai.hasKey
+    },
+    async loadModels() {
+      clearTimeout(this.modelTimer)
+      if (!this.canList) return
+      const request = ++this.modelRequest
+      const { provider, key } = this.services.ai
+      this.modelStatus = 'loading'
+      try {
+        const data = await this.api('services/models', 'POST', { provider, key: key?.trim() || '' })
+        if (request !== this.modelRequest) return
+        this.models = data.models
+        this.modelStatus = !data.models.length ? 'empty' : data.partial ? 'partial' : 'ready'
+      } catch (e) {
+        if (request !== this.modelRequest) return
+        this.models = []
+        this.modelStatus =
+          e.message === 'model_access' || e.message === 'model_limit' ? e.message : 'unavailable'
+      }
+    },
+    get modelMessage() {
+      switch (this.modelStatus) {
+        case 'loading':
+          return this.t('Modeller aranıyor…', 'Looking up models…')
+        case 'model_access':
+          return this.t(
+            'API anahtarını ve model listeleme iznini kontrol et.',
+            'Check your API key and model listing permissions.',
+          )
+        case 'model_limit':
+          return this.t(
+            'İstek sınırına ulaşıldı. Biraz sonra yenile.',
+            'Rate limit reached. Refresh later.',
+          )
+        case 'unavailable':
+          return this.t(
+            'Liste alınamadı. Yenile veya model adını elle gir.',
+            'Could not load models. Refresh or enter a model manually.',
+          )
+        case 'empty':
+          return this.t(
+            'Uygun metin modeli bulunamadı. Sağlayıcıdaki erişimini kontrol et.',
+            'No text models found. Check your provider access.',
+          )
+        case 'partial':
+          return this.t('Listenin bir kısmı gösteriliyor.', 'Only part of the list is shown.')
+        case 'ready':
+          return (
+            this.models.length +
+            this.t(
+              ' model listelendi. Kullanım izni ve kota modele göre değişebilir.',
+              ' models listed. Access and quotas may vary by model.',
+            )
+          )
+        default:
+          return this.t(
+            'API anahtarını girince modeller burada listelenir.',
+            'Enter your API key to see available models.',
+          )
+      }
+    },
+    ops: { usage: {}, jobs: {}, queue: {} },
+    get queueState() {
+      const q = this.ops.queue || {}
+      if (this.ops.locked || this.ops.protected) return this.t('Gönderim durdu','Sending paused')
+      if (q.until * 1000 > Date.now()) return this.t('Meta hız sınırı','Meta rate limit')
+      if (q.pressure) return this.t('Düşük hız','Reduced speed')
+      if (q.oldest * 1000 < Date.now() - 60000 && q.ready) return this.t('Gecikme var','Delayed')
+      return q.ready || q.working ? this.t('İşleniyor','Processing') : this.t('Kuyruk boş','Queue empty')
+    },
+    get queueAdvice() {
+      const q = this.ops.queue || {}
+      if (this.ops.locked || this.ops.protected) return this.diagnosis
+      if (q.until * 1000 > Date.now()) return this.t('Yeni işler bu zamana kadar bekler · ','New work waits until ')+this.stamp(q.until)
+      if (q.ready && q.oldest * 1000 < Date.now()-60000)
+        return this.t('En eski olay · ','Oldest event · ')+this.stamp(q.oldest)+this.t('. Dakikalık zamanlayıcıyı kontrol et.','. Check the minute cron trigger.')
+      if (q.pressure) return this.t('Tahmini günlük kullanım %80’e ulaştı. Aynı anda en fazla iki yeni olay işlenir.', 'Estimated daily usage reached 80%. Up to two new events run at a time.')
+      return this.t('İmzalı olaylar önce D1’e kaydedilir. Sonucu belirsiz DM tekrar gönderilmez.', 'Signed events are saved in D1 first. Uncertain DM attempts are never replayed.')
+    },
+    release: null,
+    backupKey: '',
+    previous: '',
+    days: 0,
+    get counters() {
+      const u = this.ops.usage
+      return [
+        ['HTTP', u.requests, 100000],
+        [this.t('D1 yazma', 'D1 writes'), u.writes, 100000],
+        [this.t('D1 okuma', 'D1 reads'), u.reads, 5000000],
+        ['D1 · MB', Math.ceil((u.bytes || 0) / 10000) / 100, 500],
+      ]
+    },
+    readiness: [],
+    get prerequisites() {
+      return [
+        this.t('Instagram hesabım işletme veya içerik üreticisi hesabı.', 'I use an Instagram Business or Creator account.'),
+        this.t('Meta geliştirici panelini açabiliyorum ve istenen doğrulamaları tamamladım.', 'I can access the developer dashboard and have completed the requested checks.'),
+        this.t('Uygulamayı ve bağlı işletme varlıklarını yönetme yetkim var.', 'I can manage the app and its linked business assets.'),
+        this.t('Yorum ve mesaj izinlerini, dış hesaplar için yayın ve inceleme durumunu kontrol ettim.', 'I checked comment and messaging permissions, publication and review status for external accounts.'),
+      ]
+    },
+    advice(reason) {
+      const labels = {
+        subscription: ['Meta aboneliği onaylamadı. Uygulamadaki webhook alanlarını ve izinleri kontrol et.', 'Meta did not confirm the subscription. Check webhook fields and permissions.'],
+        blocked: ['Meta API erişimini engelledi. Geliştirici panelindeki doğrulama ve kısıtlama bildirimlerini incele. Erişim açılınca yeniden kontrol et.', 'Meta blocked API access. Check verification and restrictions in the developer dashboard. Check again after access is restored.'],
+        token: ['Anahtar geçersiz veya süresi dolmuş olabilir. Meta’da kontrol edip gerekirse 2. adımda yenile.', 'The token may be invalid or expired. Check it in Meta and replace it in step 2 if needed.'],
+        permission: ['Uygulama izinlerini, hesap rollerini ve bağlı Instagram hesabını kontrol et.', 'Check app permissions, account roles and the linked Instagram account.'],
+        account: ['Instagram hesap kimliği eşleşmiyor. Bağlı hesabı kontrol et.', 'The Instagram account ID does not match. Check the linked account.'],
+        limit: ['İstek sınırına ulaşıldı. Bir süre bekle ve kullanımını kontrol et.', 'Request limit reached. Wait and check usage.'],
+        parameter: ['Hesap kimliğini ve istenen API alanlarını kontrol et.', 'Check the account ID and requested API fields.'],
+        unreachable: ['Meta yanıtı doğrulanamadı. Bağlantıyı kontrol edip daha sonra tekrar dene.', 'Could not verify the Meta response. Check connectivity and retry later.'],
+      }
+      return labels[reason]?.[this.lang === 'tr' ? 0 : 1] || ''
+    },
+    launchStart: null,
+    launchRule: '',
+    received: false,
+    get launchRules() {
+      return this.dashboard.rules.filter(r => r.active && r.options.trigger === 'comment')
+    },
+    get observation() {
+      if (this.launchStart === null || !this.launchRule) return null
+      const fresh = this.dashboard.webhooks.filter(w => w.id > this.launchStart && w.signature === 'verified')
+      const events = fresh.flatMap(w => w.details).filter(d => d.event === 'comments')
+      return events.find(d => d.rule === Number(this.launchRule)) || events.find(d => !d.rule)
+    },
+    get accepted() {
+      const d = this.observation
+      return !!(d && d.rule === Number(this.launchRule) && d.result === 'sent' && d.log)
+    },
+    observe(reset) {
+      return this.run(async () => {
+        await this.refresh()
+        this.received = false
+        await this.loadSystem()
+        if (reset) {
+          this.launchStart = this.dashboard.webhooks[0]?.id || 0
+          this.launchRule = String(this.launchRules[0]?.id || '')
+        }
+      })
+    },
+    get diagnosis() {
+      const s = this.ops
+      if (s.locked)
+        return this.t(
+          'Kayıtlar açılamadı. Eski yönetici parolanla kurtar.',
+          'Settings are locked. Recover using the previous password.',
+        )
+      if (!s.configured)
+        return this.t('Adım 2’de Meta bilgilerini kaydet.', 'Save Meta credentials in step 2.')
+      if (s.protected) return this.t(
+        'Koruma açık. Gönderimler bekliyor. Profil saatte bir kontrol edilir. Erişim dönünce yeni olaylar işlenir. Atlanan yorumlar tekrar gönderilmez.',
+        'Protection active. Sending is paused. Hourly profile checks resume processing of new events when access returns. Skipped comments are not replayed.',
+      ) + ' ' + this.advice(s.monitor?.status)
+      if (!s.verified && this.state.previousWebhook)
+        return this.t(
+          'Başka bir webhook adresi doğrulanmış. Adım 3’teki URL ve doğrulama kodunu Meta’ya kaydet.',
+          'A different webhook URL was verified. Save the URL and verify token from step 3 in Meta.',
+        )
+      if (!s.verified) return this.t('Adım 3’te bu adresi doğrula.', 'Verify this address in step 3.')
+      const code = s.monitor?.status
+      if (this.result?.error) return this.advice(this.result.reason)
+      if (this.advice(code)) return this.advice(code)
+      if (s.last?.signature === 'mismatch')
+        return this.t(
+          'Son imza uyuşmadı. App Secret ve uygulamayı kontrol et.',
+          'Last signature mismatch. Check the app and App Secret.',
+        )
+      if (!s.good)
+        return this.t(
+          'İmzalı olay görülmedi. Abonelikleri kontrol edip başka hesaptan yorum yap.',
+          'No signed event seen. Check subscriptions and comment from another account.',
+        )
+      if (['send_error', 'process_error'].includes(s.last?.result))
+        return this.t(
+          'Son işlem başarısız. Mesaj geçmişini aç.',
+          'Last event failed. Check message history.',
+        )
+      return code === 'ok'
+        ? this.t(
+            'Profil okunuyor. Son kayıtlarda imzalı olay var.',
+            'Profile accessible. Signed event in recent history.',
+          )
+        : this.t('Profil kontrolü bekleniyor.', 'Awaiting profile check.')
+    },
+    async loadSystem() {
+      this.ops = await this.api('system')
+      this.days = this.ops.retention
+    },
+    checkRelease() {
+      return this.run(async () => {
+        this.release = await this.api('system/version')
+      })
+    },
+    checkSystem() {
+      return this.run(async () => {
+        await this.api('system/check', 'POST')
+        this.state = await this.api('state')
+        this.result = null
+        await this.loadSystem()
+      })
+    },
+    retain() {
+      const days = Number(this.days)
+      if (
+        days &&
+        !confirm(
+          this.t(
+            'Süreyi aşan pasif kişilerin kayıtları kalıcı olarak silinecek. Devam edilsin mi?',
+            'Inactive contact records past this limit will be permanently deleted. Continue?',
+          ),
+        )
+      )
+        return
+      return this.run(async () => {
+        await this.api('system/retention', 'PUT', { days, confirm: true })
+        await this.loadSystem()
+        this.toast(this.t('Kaydedildi', 'Saved'))
+      })
+    },
+    forgetPerson() {
+      const id = this.person.user_id
+      if (
+        !confirm(
+          this.t(
+            'Bu kişinin profili, geçmişi ve takip bağlantıları kalıcı olarak silinsin mi? STOP korunur.',
+            'Permanently erase this profile, history and tracking links? STOP is preserved.',
+          ) +
+            ' ' +
+            id,
+        )
+      )
+        return
+      return this.run(async () => {
+        await this.api('contacts/' + id, 'DELETE', { confirm: id })
+        delete this.drafts[id]
+        this.person = null
+        this.viewing = false
+        await this.loadPeople()
+        await this.refresh()
+      })
+    },
+    recoverSettings() {
+      return this.run(async () => {
+        try {
+          await this.api('system/recover', 'POST', { previous: this.previous })
+          this.state = await this.api('state')
+          await this.loadSystem()
+          this.toast(this.t('Ayarlar kurtarıldı.', 'Settings recovered.'))
+        } finally {
+          this.previous = ''
+        }
+      })
+    },
+    async backupCipher(salt) {
+      const base = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(this.backupKey),
+        'PBKDF2',
+        false,
+        ['deriveKey'],
+      )
+      return crypto.subtle.deriveKey(
+        { name: 'PBKDF2', hash: 'SHA-256', iterations: 600000, salt },
+        base,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt'],
+      )
+    },
+    backupRules(file) {
+      return this.run(async () => {
+        try {
+          if (this.backupKey.length < 16) throw Error('backup')
+          if (file) {
+            if (file.size > 4000000 || file.size < 45) throw Error('backup')
+            const data = new Uint8Array(await file.arrayBuffer())
+            const key = await this.backupCipher(data.slice(0, 16))
+            const bytes = await crypto.subtle.decrypt(
+              { name: 'AES-GCM', iv: data.slice(16, 28) },
+              key,
+              data.slice(28),
+            )
+            const info = JSON.parse(new TextDecoder().decode(bytes))
+            if (info.format !== 'dropdm-rules-1' || !Array.isArray(info.rules)) throw Error('backup')
+            if (
+              !confirm(
+                info.rules.length +
+                  this.t(
+                    ' kural duraklatılmış kopya olarak eklensin mi?',
+                    ' rules will be added as paused copies. Continue?',
+                  ),
+              )
+            )
+              return
+            await this.api('system/restore', 'POST', info)
+            await this.refresh()
+            this.toast(this.t('Kopyalar eklendi.', 'Copies added.'))
+          } else {
+            await this.refresh()
+            const rules = this.dashboard.rules
+            if (!rules.length || rules.length > 100) throw Error('backup')
+            const salt = crypto.getRandomValues(new Uint8Array(16))
+            const iv = crypto.getRandomValues(new Uint8Array(12))
+            const bytes = new TextEncoder().encode(JSON.stringify({ format: 'dropdm-rules-1', rules }))
+            const data = await crypto.subtle.encrypt(
+              { name: 'AES-GCM', iv },
+              await this.backupCipher(salt),
+              bytes,
+            )
+            const link = document.createElement('a')
+            link.href = URL.createObjectURL(new Blob([salt, iv, data]))
+            link.download = 'dropdm-' + new Date().toISOString().slice(0, 10) + '.dropdm'
+            link.click()
+            setTimeout(() => URL.revokeObjectURL(link.href), 2000)
+          }
+        } catch {
+          throw Error('backup')
+        } finally {
+          this.backupKey = ''
+          this.$refs.importRules.value = ''
+        }
+      })
+    },
+    get serviceEvents() {
+      return [
+        ['automation.triggered', this.t('Otomasyon tetiklendi', 'Automation triggered')],
+        ['button.clicked', this.t('Butona tıklandı', 'Button clicked')],
+        ['email.collected', this.t('E-posta toplandı', 'Email collected')],
+        ['tag.added', this.t('Sıcak etiket eklendi', 'Hot tag added')],
+      ]
+    },
+    saveService(kind) {
+      if (kind === 'ai' && this.modelStatus === 'loading') return
+      return this.run(async () => {
+        const saved = await this.api('services', 'PUT', { ...this.services[kind], kind })
+        this.services[kind] = saved[kind]
+        if (kind === 'ai') {
+          this.aiSaved = { ...saved.ai }
+          this.manualModel = false
+        }
+        this.toast(this.t('Ayarlar kaydedildi.', 'Settings saved.'))
+      })
+    },
+    testService(kind) {
+      return this.run(async () => {
+        await this.api('services/test', 'POST', { kind })
+        this.toast(this.t('Test gönderildi.', 'Test sent.'))
+      })
+    },
+    get title() {
+      return this.menu.find((row) => row[0] === this.tab)?.[2]
+    },
+    flipTheme() {
+      this.theme = this.theme === 'dark' ? 'light' : 'dark'
+      root.dataset.theme = this.theme
+      localStorage.setItem('theme', this.theme)
+    },
+    fold() {
+      if (this.mobile) {
+        this.drawer = !this.drawer
+        this.$nextTick(() => (this.drawer ? this.$refs.closeMenu : this.$refs.openMenu).focus())
+      } else {
+        this.collapsed = !this.collapsed
+        localStorage.setItem('compact', this.collapsed ? 'yes' : 'no')
+      }
+    },
+    get compact() {
+      return !this.mobile && this.collapsed
+    },
+    get isDark() {
+      return this.theme === 'dark'
+    },
+    get guide() {
+      return 'https://github.com/hasanyahsitr/dropdm/blob/main/' + this.t('README.tr.md', 'README.md')
+    },
+    get summary() {
+      const { rules, stats } = this.dashboard
+      return [
+        ['send', this.t('Toplam DM', 'Total DMs'), stats.total],
+        ['clock', this.t('Son 24 saat', 'Last 24 hours'), stats.today],
+        ['bolt', this.t('Aktif otomasyon', 'Active automations'), stats.active],
+        ['pause', this.t('Duraklatılan', 'Paused automations'), rules.length - stats.active],
+      ]
+    },
+    number(n) {
+      return Number(n || 0).toLocaleString(this.lang)
+    },
+    stamp(time) {
+      return new Date(time * 1000).toLocaleString(this.lang, {
+        day: 'numeric',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    },
+    get chart() {
+      const end = Date.parse(this.dashboard.today || new Date().toISOString().slice(0, 10))
+      const days = new Map((this.dashboard.days || []).map((row) => [row.day, row.sent]))
+      const columns = Array.from({ length: this.range }, (_, i) => {
+        const date = new Date(end - (this.range - i - 1) * 86400000)
+        const value = days.get(date.toISOString().slice(0, 10)) || 0
+        const label = date.toLocaleDateString(this.lang, {
+          day: 'numeric',
+          month: 'short',
+          timeZone: 'UTC',
+        })
+        return { label, value }
+      })
+      const unit = Math.ceil(Math.max(1, ...columns.map((d) => d.value)) / 4)
+      const stride = this.range === 7 ? 1 : this.range === 14 ? 2 : 5
+      return {
+        columns: columns.map((d, i) => ({
+          ...d,
+          height: (d.value * 25) / unit,
+          show: (i + 1) % stride === 0,
+        })),
+        labels: [4 * unit, 3 * unit, 2 * unit, unit, 0],
+        sum: columns.reduce((sum, d) => sum + d.value, 0),
+      }
+    },
+    get ruleStates() {
+      const { rules, stats } = this.dashboard
+      const active = stats.active || 0
+      return [
+        ['all', this.t('Tümü', 'All'), rules.length],
+        ['active', this.t('Aktif', 'Active'), active],
+        ['paused', this.t('Duraklatıldı', 'Paused'), rules.length - active],
+      ]
+    },
+    clearFilters() {
+      this.search = ''
+      if (this.tab === 'rules') this.ruleFilter = 'all'
+      else this.logFilter = 'all'
+      this.$refs[this.tab + 'Search'].focus()
+    },
+    get visibleRules() {
+      const q = this.search.trim().toLocaleLowerCase(this.lang)
+      return this.dashboard.rules.filter(
+        (r) =>
+          (this.ruleFilter === 'all' || this.ruleFilter === (r.active ? 'active' : 'paused')) &&
+          [r.name, r.keywords, r.media_id].some((v) => v?.toLocaleLowerCase(this.lang).includes(q)),
+      )
+    },
+    get rows() {
+      if (this.tab === 'home') return this.dashboard.logs.slice(0, 5)
+      const q = this.search.trim().toLocaleLowerCase(this.lang)
+      return this.dashboard.logs.filter(
+        (r) =>
+          (this.logFilter === 'all' || this.logFilter === r.status) &&
+          [r.automation_name, r.username, r.error].some((v) =>
+            v?.toLocaleLowerCase(this.lang).includes(q),
+          ),
+      )
+    },
+    get ratio() {
+      return this.dashboard.rules.length
+        ? (100 * this.dashboard.stats.active) / this.dashboard.rules.length
+        : 0
+    },
+    status(s) {
+      return s === 'sent'
+        ? this.t('Gönderildi', 'Sent')
+        : s === 'pending'
+          ? this.t('Bekliyor', 'Pending')
+          : this.t('Hata', 'Error')
+    },
+    preview(s) {
+      return (s || '').replaceAll('{username}', 'deniz')
+    },
+    busy: false,
+    ready: false,
+    signed: false,
+    password: '',
+    notice: '',
+    failed: false,
+    timer: null,
+    state: {},
+    creds: { account: '', token: '', secret: '' },
+    secretOnly: false,
+    result: null,
+    tab: 'setup',
+    step: 1,
+    dashboard: { insights: [], stats: {}, rules: [], logs: [], webhooks: [] },
+    hookLabel(code) {
+      const labels = {
+        protected: ['Koruma açık. Gönderim atlandı.', 'Protection active. Send skipped.'],
+        invited: ['Takip daveti gönderildi', 'Follow invitation sent'],
+        unknown: ['Takip bilgisi okunamadı', 'Follow status unavailable'],
+        not_following: ['Takip etmiyor', 'Not following'],
+        following: ['Takip ediyor', 'Following'],
+        paused: ['Kişi duraklatıldı', 'Contact paused'],
+        invalid_time: ['Zaman bilgisi eksik veya geçersiz', 'Missing or invalid timestamp'],
+        expired: ['Mesajlaşma süresi doldu', 'Messaging window expired'],
+        email: ['E-posta izni istendi', 'Email consent requested'],
+        email_wait: ['E-posta veya GEÇ bekleniyor', 'Awaiting email or SKIP'],
+        delay: ['Zamanlandı', 'Scheduled'],
+        reminder: ['Hatırlatma planlandı', 'Reminder scheduled'],
+        reminded: ['Hatırlatma gönderildi', 'Reminder sent'],
+        cancelled: ['İptal edildi', 'Cancelled'],
+        unchecked: ['İmza kontrol edilemedi', 'Signature unchecked'],
+        verified: ['İmza geçerli', 'Valid signature'],
+        missing: ['İmza başlığı yok', 'Missing signature header'],
+        malformed: ['İmza biçimi hatalı', 'Malformed signature'],
+        mismatch: [
+          'İmza uyuşmadı. App Secret değerini kontrol et.',
+          'Signature mismatch. Check the app secret.',
+        ],
+        no_account: ['Hesap ayarları okunamadı', 'Account settings unavailable'],
+        json: ['Geçersiz JSON', 'Invalid JSON'],
+        envelope: [
+          'Instagram nesnesi veya entry dizisi geçersiz',
+          'Invalid Instagram object or entry array',
+        ],
+        pending: ['İşlem sonucu bekleniyor', 'Awaiting result'],
+        interrupted: ['İşlem yarıda kaldı. Tekrar göndermeden önce Instagram’ı kontrol et.', 'Interrupted. Check Instagram before sending again.'],
+        stale: ['15 dakika içinde başlayamadı. Zamanlayıcıyı kontrol et.', 'Not started within 15 minutes. Check the cron trigger.'],
+        empty: ['Olay yok', 'No events'],
+        account_mismatch: [
+          'entry.id bağlı hesapla eşleşmedi',
+          'entry.id does not match the connected account',
+        ],
+        unsupported: ['Desteklenmeyen olay', 'Unsupported event'],
+        no_value: ['Yorum verisi yok', 'Missing comment value'],
+        comment_id: ['Yorum kimliği eksik veya geçersiz', 'Missing or invalid comment ID'],
+        from_id: ['Gönderen kimliği eksik veya geçersiz', 'Missing or invalid sender ID'],
+        self: ['Kendi yorumun atlandı', 'Own comment skipped'],
+        no_text: ['Yorum metni boş', 'Empty comment text'],
+        inactive: ['Etkin otomasyon yok', 'No active automation'],
+        media: ['Gönderi eşleşmedi', 'Media did not match'],
+        keyword: ['Anahtar kelime eşleşmedi', 'No keyword match'],
+        opt_out: ['Alıcı mesajları durdurmuş', 'Recipient opted out'],
+        duplicate: ['Yinelenen gönderim engellendi', 'Duplicate delivery blocked'],
+        stop: ['Durdurma isteği kaydedildi', 'Opt-out recorded'],
+        ignored: ['Yanıt gerektirmeyen mesaj', 'No reply needed'],
+        no_reply: ['Geçerli ikinci adım yok', 'No eligible follow-up'],
+        sent: ['Meta gönderimi kabul etti', 'Meta accepted the message'],
+        send_error: ['Gönderim başarısız. Mesaj geçmişine bak.', 'Send failed. Check message history.'],
+        process_error: ['İstek işlenemedi', 'Processing failed'],
+      }
+      return labels[code]?.[this.lang === 'tr' ? 0 : 1] || code
+    },
+    eventInfo(d) {
+      return [
+        d.event,
+        d.publicReply && this.t('Yorum yanıtı · ', 'Public reply · ') + this.status(d.publicReply),
+        d.mediaError && this.t('Gönderiler alınamadı', 'Media unavailable'),
+        d.idField && 'value.' + d.idField,
+        d.rule && this.t('Otomasyon #', 'Rule #') + d.rule,
+        d.log && this.t('Mesaj #', 'Message #') + d.log,
+        d.graph && 'graph.' + d.graph + '.com',
+        d.metaStatus && 'Meta HTTP ' + d.metaStatus,
+        d.code && this.t('Kod ', 'Code ') + d.code + (d.subcode ? '/' + d.subcode : ''),
+        d.result === 'send_error' && this.advice(d.reason),
+        this.hookLabel(d.result),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    },
+    form: blank(),
+    target: 'all',
+    posts: [],
+    reel: {},
+    get reels() {
+      return this.posts.filter(p => p.type === 'Reels')
+    },
+    reelReturn: null,
+    async openReel(fromSettings = false) {
+      const resume = fromSettings && this.reelReturn
+      const assistant = resume ? resume.assistant : fromSettings ? Math.max(0, this.reelClients.findIndex(c => c.tab === this.client)) : 0
+      this.reel = { mode: fromSettings ? 'mcp' : 'api', assistant, target: resume?.target || '', source: 'instagram', id: '', link: '', saved: false, busy: false, consent: false }
+      this.reelReturn = null
+      this.$refs.reelForm.reset()
+      this.$refs.reelModal.showModal()
+      this.$refs.reelModal.scrollTop = 0
+      this.loadPosts()
+      const settings = await this.api('services').catch(() => null)
+      this.reel.saved = settings?.ai?.provider === 'openai' && settings.ai.hasKey
+    },
+    closeReel() {
+      this.$refs.reelForm.reset()
+      this.reel = {}
+    },
+    get reelClients() { return reelGuide.clients },
+    get reelClient() { return this.reelClients[this.reel.assistant || 0] },
+    get reelCommand() {
+      return 'codex mcp add dropdm --url "' + this.endpoint + '" --bearer-token-env-var DROPDM_MCP_KEY'
+    },
+    switchReel(mode) {
+      if (this.reel.busy || this.reel.draft || mode === this.reel.mode) return
+      this.$refs.reelKey.value = ''
+      this.$refs.reelFile.value = ''
+      this.reel.consent = false
+      this.reel.error = this.reel.copied = ''
+      if (mode === 'mcp' && this.reel.source === 'instagram' && this.reel.id) this.reel.target = this.reel.id
+      this.reel.mode = mode
+      this.$refs.reelModal.scrollTop = 0
+    },
+    get reelPrompt() {
+      const id = this.reel.target
+      const target = id === 'next' ? this.t(...reelGuide.next)
+        : /^\d{1,40}$/.test(id) && this.reels.some(p => p.id === id)
+          ? this.t(...reelGuide.post) + JSON.stringify(id) + '.'
+          : this.t(...reelGuide.ask)
+      return this.t(...reelGuide.prompt) + '\n\n' + target
+    },
+    get reelMediaHint() { return this.t(...(this.reelClient.media || reelGuide.text)) },
+    async copyReel(kind) {
+      if (this.reel.mode !== 'mcp') return
+      const field = kind === 'url' ? this.$refs.reelUrl : this.$refs.reelPrompt
+      try {
+        await navigator.clipboard.writeText(field.value)
+        this.reel.copied = kind
+      } catch {
+        field.focus()
+        field.select()
+        this.reel.copied = 'manual'
+      }
+    },
+    openReelMcp() {
+      this.reelReturn = { assistant: this.reel.assistant, target: this.reel.target }
+      if (this.reelClient.tab) this.client = this.reelClient.tab
+      this.$refs.reelModal.close()
+      this.go('mcp')
+    },
+    get reelProblem() {
+      return ({
+        key: this.t('OpenAI API anahtarını gir.', 'Enter an OpenAI API key.'),
+        media: this.t('Video alınamadı. MP4 dosyasını yükleyebilirsin.', 'Video unavailable. Try uploading the MP4.'),
+        size: this.t('En fazla 20 MB boyutunda bir MP4 seç.', 'Choose an MP4 up to 20 MB.'),
+        format: this.t('Geçerli bir MP4 seç.', 'Choose a valid MP4.'),
+        access: this.t('Anahtarın Astra, Files ve Responses erişimini kontrol et.', 'Check key access to Astra, Files and Responses.'),
+        quota: this.t('OpenAI kotanı ve kullanım limitini kontrol et.', 'Check OpenAI quota and rate limits.'),
+        no_cue: this.t('Net bir yorum çağrısı bulunamadı. Anahtar kelimeyi kendin belirleyebilirsin.', 'No clear comment prompt found. You can set a keyword manually.'),
+        result: this.t('Öneri doğrulanamadı. Manuel kural oluşturabilirsin.', 'Could not verify the suggestion. You can create a rule manually.'),
+        link: this.t('Geçerli bir https:// bağlantısı gir.', 'Enter a valid https:// link.'),
+      })[this.reel.error] || this.t('Video incelenemedi. Dosyayı ve bağlantını kontrol et.', 'Analysis failed. Check the video and your connection.')
+    },
+    async analyzeReel() {
+      if (this.reel.mode !== 'api' || this.reel.busy || !this.reel.consent) return
+      const body = new FormData()
+      if (this.reel.source === 'instagram') {
+        if (!this.reels.some(p => p.id === this.reel.id)) return
+        body.set('media_id', this.reel.id)
+      } else {
+        const file = this.$refs.reelFile.files[0]
+        if (!file || file.size > 20 * 1024 * 1024) { this.reel.error = 'size'; return }
+        body.set('file', file, 'reel.mp4')
+      }
+      body.set('lang', this.lang)
+      body.set('consent', 'yes')
+      body.set('key', this.$refs.reelKey.value.trim())
+      this.$refs.reelKey.value = ''
+      this.reel.error = ''
+      this.reel.busy = true
+      try {
+        const { draft } = await this.api('reels/draft', 'POST', body)
+        this.reel.draft = draft
+        this.reel.publicReply = false
+        this.$refs.reelModal.scrollTop = 0
+      } catch (e) {
+        this.reel.error = e.message
+      } finally {
+        this.reel.busy = false
+      }
+    },
+    applyReel() {
+      const d = this.reel.draft
+      const link = this.reel.link.trim()
+      if (link || d.needsLink) {
+        try {
+          const url = new URL(link)
+          if (url.protocol !== 'https:' || url.username || url.password || /\s/.test(link)) throw Error()
+        } catch { this.reel.error = 'link'; return }
+      }
+      const rule = blank()
+      Object.assign(rule, { name: d.name, media_id: d.media_id || '', keywords: d.keyword,
+        opening: d.opening + (link ? '\n' + link : ''), active: false })
+      rule.options.next = d.media_id ? 0 : 1
+      rule.options.replies = this.reel.publicReply ? d.reply : ''
+      this.$refs.reelModal.close()
+      this.edit(rule)
+    },
+    mediaBusy: false,
+    mediaFail: false,
+    node: 1,
+    branchB: false,
+    variantB: false,
+    phoneDark: true,
+    alerts: { unread: [], problems: [] },
+    noticesOpen: false,
+    polling: false,
+    syncError: false,
+    snippets: [],
+    newSnippet: '',
+    snippetsOpen: false,
+    original: {},
+    get alertCount() {
+      return this.alerts.unread.length + this.alerts.problems.length
+    },
+    async pollInbox(force = false) {
+      if (!this.signed || this.approval || this.busy || this.polling || document.hidden) return
+      this.polling = true
+      const tab = this.tab, offset = this.offset, selected = this.person?.user_id
+      const previousAlerts = this.alerts
+      const unchanged = () => this.signed && !this.busy && previousAlerts === this.alerts && this.tab === tab &&
+        this.offset === offset && this.person?.user_id === selected
+      try {
+        const since = !force && this.alerts.pulse ? '?since=' + this.alerts.pulse : ''
+        const alerts = await this.api('notifications' + since)
+        if (!unchanged()) return
+        if (alerts.unchanged) { this.syncError = false; return }
+        this.syncError = false
+        if (tab !== 'inbox') {
+          this.alerts = alerts
+          return
+        }
+        const rows = await this.api('contacts?offset=' + offset)
+        if (!unchanged()) return
+        if (selected && !rows.some(p => p.user_id === selected)) {
+          const pinned = await this.api('contacts?user=' + selected)
+          if (!unchanged()) return
+          if (pinned.length) rows.unshift(pinned[0])
+        }
+        const current = rows.find(p => p.user_id === selected)
+        if (!current) {
+          if (!selected && rows.length) {
+            const messages = await this.api('contacts/' + rows[0].user_id)
+            if (!unchanged()) return
+            this.presentChat(rows[0], messages, false)
+          } else if (selected && !this.editingContact && !this.drafts[selected]) {
+            this.person = null
+            this.viewing = false
+            this.messages = []
+          } else if (selected) return
+        } else if (current.last_id !== this.person.last_id) {
+          const messages = await this.api('contacts/' + selected)
+          if (!unchanged()) return
+          const el = this.$refs.thread
+          const bottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 45
+          this.presentChat(current, messages, false, bottom)
+        } else this.person = current
+        this.alerts = alerts
+        this.inbox = rows
+        if (this.viewing && this.chatVisible && this.$refs.thread?.offsetWidth) await this.markRead()
+      } catch {
+        this.syncError = true
+      } finally {
+        this.polling = false
+      }
+    },
+    get chatVisible() {
+      return !!this.person && this.people.some(p => p.user_id === this.person.user_id)
+    },
+    async markRead() {
+      const p = this.person
+      const id = this.messages.at(-1)?.id
+      if (!p?.unread || !id) return
+      await this.api('read/' + p.user_id, 'POST', { id })
+      p.unread = 0
+      this.alerts.unread = this.alerts.unread.filter(a => a.user_id !== p.user_id || a.latest > id)
+    },
+    openAlert(user) {
+      return this.run(async () => {
+        const rows = await this.api('contacts?user=' + user)
+        if (!rows.length) return
+        this.snippets = await this.api('snippets')
+        this.offset = 0
+        this.query = ''
+        this.inboxFilter = 'all'
+        const all = await this.api('contacts?offset=0')
+        this.inbox = all.some(p => p.user_id === user) ? all : [rows[0], ...all]
+        this.nav('inbox')
+        const contact = this.inbox.find(p => p.user_id === user)
+        await this.openPerson(contact)
+      })
+    },
+    resolveIssue(issue, action) {
+      if (action !== 'dismiss' && !confirm(this.t(
+        'Instagram’da sonucu kontrol ettin mi? Yalnızca kayıt değişir, mesaj gönderilmez.',
+        'Did you check Instagram? This only changes the record. No DM will be sent.',
+      ))) return
+      return this.run(async () => {
+        await this.api('resolve/' + issue.id, 'POST', { action })
+        this.alerts = await this.api('notifications')
+        await this.refresh()
+      })
+    },
+    saveSnippets(items) {
+      return this.run(async () => {
+        this.snippets = await this.api('snippets', 'PUT', { items })
+        this.newSnippet = ''
+      })
+    },
+    insertSnippet(text) {
+      const id = this.person.user_id
+      const draft = this.drafts[id]
+      this.drafts[id] = (draft ? draft + '\n' : '') + text.replaceAll('{username}', () => this.person.username)
+      this.snippetsOpen = false
+      this.$nextTick(() => this.$refs.reply.focus())
+    },
+    inbox: [],
+    person: null,
+    messages: [],
+    query: '',
+    inboxFilter: 'all',
+    drafts: {},
+    viewing: false,
+    mailWidth: 0,
+    profileChoice: null,
+    editingContact: false,
+    contactForm: {},
+    inboxTime: Date.now(),
+    offset: 0,
+    sheetUrl: '',
+    sheetKey: '',
+    flowIcon(rule) {
+      const kind = rule.options.trigger
+      if (kind === 'comment') return rule.media_id ? 'post' : rule.options.next ? 'next' : 'comment'
+      return kind
+    },
+    get triggers() {
+      return {
+        comment: this.t('Gönderi veya Reels yorumu', 'Post or Reel comment'),
+        dm: this.t('DM anahtar kelimesi', 'DM keyword'),
+        default: this.t('Varsayılan DM yanıtı', 'Default DM reply'),
+        story: this.t('Hikâye yanıtı', 'Story reply'),
+        mention: this.t('Hikâyede bahsetme', 'Story mention'),
+        starter: this.t('Sohbet başlangıcı', 'Conversation starter'),
+        ref: this.t('DM bağlantısı', 'DM link'),
+        live: this.t('Canlı yayın yorumu', 'Live comment'),
+        ad: this.t('Reklam', 'Ad'),
+      }
+    },
+    get opts() {
+      return this.form.options
+    },
+    get words() {
+      return ['comment', 'live', 'story', 'dm'].includes(this.opts.trigger)
+    },
+    get chosen() {
+      return this.target === 'post' && this.opts.trigger === 'comment'
+        ? this.posts.find((p) => p.id === this.form.media_id)
+        : null
+    },
+    get refLink() {
+      return (
+        'https://ig.me/m/' +
+        (this.state.tested || 'username') +
+        '?ref=' +
+        encodeURIComponent(this.form.keywords)
+      )
+    },
+    get profileOpen() {
+      if (!this.chatVisible) return false
+      if (this.mailWidth < 690 && !this.viewing) return false
+      return !!this.person && (this.profileChoice ?? this.mailWidth >= 990)
+    },
+    get people() {
+      const normalize = (s) => s.toLowerCase().replace(/[ıİ]/g, 'i').replace(/\u0307/g, '')
+      const q = normalize(this.query.trim().replace(/^@/, ''))
+      return this.inbox.filter((p) => {
+        if (this.inboxFilter === 'unread' && !p.unread) return false
+        if (this.inboxFilter === 'open' && !this.replyAllowed(p)) return false
+        if (this.inboxFilter === 'paused' && (!p.paused || p.stopped)) return false
+        if (this.inboxFilter === 'stop' && !p.stopped) return false
+        return !q || normalize([p.username, p.tags, p.user_id, p.email, p.fields].join(' ')).includes(q)
+      })
+    },
+    portraitTarget() {
+      let observer, timer
+      return {
+        observePhoto(element, contact) {
+          if (!window.IntersectionObserver) return
+          observer = new IntersectionObserver(([entry]) => {
+            clearTimeout(timer)
+            if (entry.isIntersecting) timer = setTimeout(() => this.loadPhoto(contact, element), 260)
+          })
+          observer.observe(element)
+        },
+        destroy() {
+          clearTimeout(timer)
+          observer?.disconnect()
+        },
+      }
+    },
+    async loadPhoto(contact, element) {
+      const id = contact.user_id
+      if (!contact.last_in || contact.stopped || !this.signed || this.tab !== 'inbox' || Date.now() < photoCooldown ||
+          pendingPhotos.has(id) || Date.now() < (photoTimes.get(id) || 0)) return
+      const rect = element.getBoundingClientRect()
+      const bounds = element.closest('.people')?.getBoundingClientRect()
+      if (!rect.height || rect.bottom <= Math.max(0, bounds?.top || 0) ||
+          rect.top >= Math.min(innerHeight, bounds?.bottom || innerHeight)) return
+      if (fetchingPhotos >= 2) {
+        setTimeout(() => this.loadPhoto(contact, element), 350)
+        return
+      }
+      pendingPhotos.add(id)
+      fetchingPhotos++
+      const session = this.pictures
+      try {
+        const { url, backoff } = await this.api('contacts/' + id + '/photo')
+        if (session !== this.pictures || !this.signed) return
+        if (backoff) photoCooldown = Date.now() + 300000
+        this.pictures[id] = url
+        photoTimes.set(id, Date.now() + (url ? 1800000 : 300000))
+      } catch {
+        photoTimes.set(id, Date.now() + 60000)
+      } finally {
+        pendingPhotos.delete(id)
+        fetchingPhotos--
+      }
+    },
+    messageText(text) {
+      if (text === '[Story @]') return this.t('Hikâyesinde senden bahsetti', 'Mentioned you in a story')
+      if (text === '[Ref]') return this.t('DM bağlantısından geldi', 'Opened a DM link')
+      if (text === '[…]' || text === '[...]') return this.t('İçeriği Instagram’da görüntüle', 'View content on Instagram')
+      return text
+    },
+    initials(p) {
+      const parts = p.username.split(/[._]+/).filter(Boolean)
+      if (!parts.length) return p.user_id.slice(-2)
+      const letters = parts.length > 1 ? parts[0][0] + parts[1][0] : parts[0].slice(0, 2)
+      return letters.toUpperCase()
+    },
+    contactName(p) {
+      return p.username ? '@' + p.username : p.user_id
+    },
+    snippet(p) {
+      if (p.stopped) return this.t('Mesajları durdurdu', 'Opted out')
+      const prefix = p.paused ? this.t('Duraklatıldı · ', 'Paused · ')
+        : p.last_direction === 'manual' ? this.t('Sen · ', 'You · ') : ''
+      return prefix + (this.messageText(p.last_message) || p.tags || this.t('Henüz mesaj yok', 'No messages yet'))
+    },
+    contactTime(time) {
+      const date = new Date(time * 1000)
+      return date.toDateString() === new Date(this.inboxTime).toDateString()
+        ? this.clock(time)
+        : date.toLocaleDateString(this.lang, { day: 'numeric', month: 'short' })
+    },
+    clock(time) {
+      return new Date(time * 1000).toLocaleTimeString(this.lang, { hour: '2-digit', minute: '2-digit' })
+    },
+    dayLabel(time) {
+      const date = new Date(time * 1000)
+      const today = new Date(this.inboxTime)
+      if (date.toDateString() === today.toDateString()) return this.t('Bugün', 'Today')
+      today.setDate(today.getDate() - 1)
+      if (date.toDateString() === today.toDateString()) return this.t('Dün', 'Yesterday')
+      return date.toLocaleDateString(this.lang, { day: 'numeric', month: 'long', year: 'numeric' })
+    },
+    replyAllowed(p) {
+      return !p.stopped && p.last_in > this.inboxTime / 1000 - 86400
+    },
+    get canSend() {
+      return !!this.person && this.replyAllowed(this.person)
+    },
+    get replyStatus() {
+      const p = this.person
+      if (!p) return ''
+      if (p.stopped) return this.t('Bu kişi STOP ile mesajları durdurdu.', 'This contact opted out with STOP.')
+      if (!p.last_in)
+        return this.t('Bu kişi DM gönderdiğinde yanıt verebilirsin.', 'You can reply once this contact sends a DM.')
+      if (!this.canSend)
+        return this.t('24 saat doldu. Yeni bir DM geldiğinde yanıt verebilirsin.', '24 hours elapsed. A new DM will reopen replies.')
+      const minutes = Math.ceil((p.last_in * 1000 + 86400000 - this.inboxTime) / 60000)
+      return this.t('Yanıt süresi · ', 'Reply window · ') +
+        (minutes >= 60 ? Math.floor(minutes / 60) + this.t(' sa ', 'h ') : '') +
+        (minutes % 60) + this.t(' dk kaldı', 'm left')
+    },
+    editContact() {
+      const { paused, tags, fields, note } = this.person
+      this.original = { paused: !!paused, tags, fields, note: note || '' }
+      this.contactForm = { ...this.original }
+      this.editingContact = true
+    },
+    async loadPosts() {
+      if (this.mediaBusy || !this.state.account) return
+      this.mediaBusy = true
+      this.mediaFail = false
+      try {
+        this.posts = (await this.api('media')).posts
+      } catch {
+        this.mediaFail = true
+        this.posts = []
+      } finally {
+        this.mediaBusy = false
+      }
+    },
+    setNode(n) {
+      this.node = n
+      this.$nextTick(() => {
+        this.$refs.stream.scrollTop = n >= 3 ? this.$refs.stream.scrollHeight : 0
+      })
+      this.$nextTick(() => {
+        const el = this.$refs.fields.querySelector('[data-node="' + n + '"]')
+        this.$refs.fields.scrollTop +=
+          el.getBoundingClientRect().top - this.$refs.fields.getBoundingClientRect().top - 18
+      })
+    },
+    async loadPeople(offset = 0) {
+      if (offset !== this.offset) {
+        this.viewing = false
+        this.profileChoice = null
+      }
+      const rows = await this.api('contacts?offset=' + offset)
+      if (!rows.length && offset) return this.loadPeople(offset > this.offset ? this.offset : 0)
+      if (this.person && this.offset === offset && !rows.some(p => p.user_id === this.person.user_id)) {
+        const pinned = await this.api('contacts?user=' + this.person.user_id)
+        if (pinned.length) rows.unshift(pinned[0])
+      }
+      const person = rows.find((p) => p.user_id === this.person?.user_id) || rows[0]
+      if (person) await this.openPerson(person, false)
+      else {
+        this.person = null
+        this.viewing = false
+        this.messages = []
+      }
+      this.offset = offset
+      this.inbox = rows
+    },
+    async openPerson(p, view = true) {
+      const messages = await this.api('contacts/' + p.user_id)
+      this.presentChat(p, messages, view)
+      if (view) {
+        if (this.inboxFilter === 'unread') this.inboxFilter = 'all'
+        await this.markRead()
+      }
+    },
+    presentChat(p, messages, view, scroll = true) {
+      if (this.person?.user_id !== p.user_id) {
+        this.editingContact = false
+        this.snippetsOpen = false
+      }
+      if (view) {
+        this.viewing = true
+        if (this.mailWidth < 990) this.profileChoice = false
+      }
+      this.inboxTime = Date.now()
+      this.drafts[p.user_id] ??= ''
+      this.person = p
+      this.messages = messages.map((message, i) => ({
+        ...message,
+        startsDay: !i || new Date(message.created_at * 1000).toDateString() !==
+          new Date(messages[i - 1].created_at * 1000).toDateString(),
+      }))
+      if (scroll) this.scrollThread()
+    },
+    scrollThread() {
+      this.$nextTick(() => {
+        if (this.$refs.thread) this.$refs.thread.scrollTop = this.$refs.thread.scrollHeight
+      })
+    },
+    personAction(send = false) {
+      return this.run(async () => {
+        const id = this.person.user_id
+        this.inboxTime = Date.now()
+        if (!this.chatVisible || (send && (!this.canSend || !this.drafts[id].trim() || this.drafts[id].length > 1000))) return
+        const changes = Object.fromEntries(Object.entries(this.contactForm)
+          .filter(([key, value]) => value !== this.original[key]))
+        await this.api(
+          'contacts/' + id,
+          send ? 'POST' : 'PATCH',
+          send ? { text: this.drafts[id] } : { ...changes, original: this.original },
+        )
+        if (send) {
+          this.drafts[id] = ''
+          await this.markRead()
+        }
+        else this.editingContact = false
+        this.toast(send ? this.t('Yanıt gönderildi', 'Reply sent') : this.t('Kişi kaydedildi', 'Contact saved'))
+        await this.loadPeople(this.offset)
+      })
+    },
+    integrate(action) {
+      const prompt =
+        action === 'starters'
+          ? this.t(
+              'Meta’daki mevcut sohbet başlangıçlarını etkin sorularınla değiştir?',
+              'Replace existing Meta conversation starters with active questions?',
+            )
+          : this.t(
+              'Meta’da comments, messages, live_comments, messaging_postbacks ve messaging_referral alanlarını etkinleştir?',
+              'Subscribe to comments, messages, live_comments, messaging_postbacks and messaging_referral on Meta?',
+            )
+      if (!confirm(prompt)) return
+      return this.run(async () => {
+        await this.api('integrations', 'POST', { action })
+        await this.refresh()
+        this.toast(this.t('Meta onayladı', 'Confirmed by Meta'))
+      })
+    },
+    sync() {
+      if (
+        !confirm(
+          this.t(
+            'Mesajları reddetmeyen kişilerin kimlik, kullanıcı adı, etiket, özel alan ve izinli e-postalarını bu Google Sheets adresine gönder?',
+            'Send IDs, usernames, tags, fields and opted-in emails of non-stopped contacts to this Google Sheets deployment?',
+          ),
+        )
+      )
+        return
+      return this.run(async () => {
+        let offset = 0,
+          count
+        try {
+          do {
+            count = (
+              await this.api('sheets', 'POST', { url: this.sheetUrl, key: this.sheetKey, offset })
+            ).count
+            offset += count
+          } while (count === 500)
+          this.toast(offset + this.t(' kişi aktarıldı', ' contacts exported'))
+        } finally {
+          this.sheetKey = ''
+        }
+      })
+    },
+    two: false,
+    key: '',
+    client: 'Cursor',
+    clients: [
+      'Cursor',
+      'Antigravity',
+      'Gemini CLI',
+      'Grok Build',
+      'Claude Desktop',
+      'ChatGPT',
+      'Responses API',
+    ],
+    approval: location.pathname === '/oauth/authorize',
+    endpoint: location.origin + '/mcp',
+    approve() {
+      return this.run(async () => {
+        const data = await this.api(
+          'authorize',
+          'POST',
+          Object.fromEntries(new URLSearchParams(location.search)),
+        )
+        location.replace(data.url)
+      })
+    },
+    t(tr, en) {
+      return this.lang === 'tr' ? tr : en
+    },
+    change() {
+      this.lang = this.t('en', 'tr')
+      localStorage.setItem('lang', this.lang)
+      document.documentElement.lang = this.lang
+    },
+    get steps() {
+      return [
+        [this.t('Meta uygulaması', 'Meta app'), this.t('Uygulama oluştur', 'Create your app')],
+        [this.t('Hesap bilgileri', 'Account details'), this.t('Hesabını bağla', 'Link your account')],
+        ['Webhook', this.t('Olayları etkinleştir', 'Enable events')],
+        [this.t('Canlı test', 'Live test'), this.t('Bağlantıyı doğrula', 'Check connection')],
+      ]
+    },
+    get config() {
+      const url = location.origin + '/mcp',
+        key = this.key || 'MCP_API_KEY'
+      const remote = { url, headers: { Authorization: 'Bearer ' + key } }
+      const desktop = {
+        command: 'npx',
+        args: ['-y', 'mcp-remote', url, '--header', 'Authorization:${AUTH_HEADER}'],
+        env: { AUTH_HEADER: 'Bearer ' + key },
+      }
+      const chat = {
+        tools: [
+          {
+            type: 'mcp',
+            server_label: 'dropdm',
+            server_url: url,
+            authorization: key,
+            require_approval: 'always',
+          },
+        ],
+      }
+      const plugin = { mcpServers: { dropdm: { type: 'http', url } } }
+      return JSON.stringify(
+        this.client === 'ChatGPT'
+          ? plugin
+          : this.client === 'Responses API'
+            ? chat
+            : {
+                mcpServers: {
+                  dropdm: ['Cursor', 'Grok Build'].includes(this.client)
+                    ? remote
+                    : this.client === 'Gemini CLI'
+                      ? { httpUrl: url, headers: remote.headers }
+                      : this.client === 'Antigravity'
+                        ? { serverUrl: url, headers: remote.headers }
+                        : desktop,
+                },
+              },
+        null,
+        2,
+      )
+    },
+    toast(message, failed = false) {
+      clearTimeout(this.timer)
+      this.notice = message
+      this.failed = failed
+      this.timer = setTimeout(() => (this.notice = ''), 4500)
+    },
+    async run(fn, view = null) {
+      if (this.busy) return
+      this.busy = true
+      if (view) this.retryView = null
+      try {
+        await fn()
+      } catch (e) {
+        if (view && this.signed && e.message !== 'session') {
+          this.retryView = view
+          this.drawer = false
+          this.$nextTick(() => this.$refs.retryNotice.focus())
+          return
+        }
+        this.toast(
+          {
+            backup: this.t(
+              'Yedek parolasını, dosyayı ve kural sayısını kontrol et.',
+              'Check the backup password, file and rule count.',
+            ),
+            stale: this.t('Kişi kaydı değişti. Yenile ve güncel kaydı tekrar düzenle.', 'Contact changed. Refresh and edit the latest version.'),
+            account_locked: this.t('Bu kurulum tek Instagram hesabına bağlı. Farklı hesap için ayrı kurulum kullan.', 'Use a separate installation for a different Instagram account.'),
+            password: this.t('Parola hatalı.', 'Incorrect password.'),
+            session: this.t('Oturum sona erdi.', 'Session expired.'),
+            limit: this.t('10 dakika sonra tekrar dene.', 'Try again in 10 minutes.'),
+            delivery: this.t(
+              'Test başarısız. Kayıtlı bilgileri kontrol et.',
+              'Delivery failed. Check saved settings.',
+            ),
+            invalid: this.t(
+              'Alanları kontrol et. STOP ve DURDUR düğme adı olamaz.',
+              'Check the fields. STOP and DURDUR are reserved.',
+            ),
+          }[e.message] ||
+            (e.message.startsWith('Meta ') ? e.message : '') ||
+            this.t('İşlem başarısız. Bağlantıyı kontrol et.', 'Request failed. Check your connection.'),
+          true,
+        )
+      } finally {
+        this.busy = false
+        this.ready = true
+      }
+    },
+    async api(path, method = 'GET', body = {}) {
+      const multipart = typeof FormData !== 'undefined' && body instanceof FormData
+      const r = await fetch('/api/' + path, {
+        method,
+        headers: multipart ? { 'X-DropDM-Reel': '1' } : { 'Content-Type': 'application/json' },
+        body: method === 'GET' ? undefined : multipart ? body : JSON.stringify(body),
+      })
+      const data = await r.json()
+      if (!r.ok) {
+        if (r.status === 401) {
+          this.signed = false
+          this.drawer = false
+          this.retryView = null
+          this.alerts = { unread: [], problems: [] }
+          this.snippets = []
+          this.noticesOpen = false
+          this.drafts = {}
+          this.pictures = {}
+          photoTimes.clear()
+          photoCooldown = 0
+          this.person = null
+          this.inbox = []
+          this.messages = []
+          this.editingContact = false
+          this.key = ''
+          this.$refs.editor?.close()
+          this.$refs.reelModal?.close()
+        }
+        throw Error(data.error)
+      }
+      return data
+    },
+    watchMailbox(element) {
+      const mailbox = new ResizeObserver(([entry]) => {
+        if (entry.contentRect.width) this.mailWidth = entry.contentRect.width
+      })
+      mailbox.observe(element)
+    },
+    async init() {
+      setInterval(() => {
+        if (this.tab === 'inbox' && this.signed) this.inboxTime = Date.now()
+      }, 10000)
+      setInterval(() => this.pollInbox(), 30000)
+      document.addEventListener('visibilitychange', () => this.pollInbox())
+      window.addEventListener('hashchange', () => {
+        const target = location.hash.slice(1)
+        if (this.signed && this.menu.some((row) => row[0] === target)) this.go(target)
+      })
+      compactScreen.addEventListener('change', (e) => {
+        this.mobile = e.matches
+        this.drawer = false
+      })
+      await this.run(() => this.startPanel())
+    },
+    async startPanel() {
+      this.bootError = false
+      this.ready = false
+      try {
+        await this.load()
+      } catch (e) {
+        if (e.message === 'session') return
+        this.bootError = true
+      }
+    },
+    async load() {
+      this.state = await this.api('state')
+      this.signed = true
+      if (this.approval) return
+      this.alerts = await this.api('notifications')
+      this.secretOnly = false
+      this.creds.account = this.state.account || ''
+      this.step = this.state.previousWebhook ? 3 : this.state.tested ? 4 : this.state.account ? 3 : 1
+      if (!this.state.tested || location.pathname === '/setup') {
+        await this.loadSystem()
+        this.nav(location.hash === '#system' ? 'system' : 'setup')
+      } else {
+        await this.refresh()
+        if (location.hash === '#system') await this.loadSystem()
+        if (location.hash === '#services') await this.loadServices()
+        if (location.hash === '#inbox') {
+          this.snippets = await this.api('snippets')
+          await this.loadPeople()
+        }
+        this.nav(
+          this.menu.some((row) => row[0] === location.hash.slice(1)) ? location.hash.slice(1) : 'home',
+        )
+      }
+    },
+    nav(tab) {
+      if (this.tourIndex >= 0 && this.tour[this.tourIndex][0] !== tab) this.tourIndex = -1
+      if (tab === 'home' && !localStorage.getItem('dropdm-tour') && !this.dashboard.rules.length && this.state.tested)
+        this.tourIndex = 0
+      this.noticesOpen = false
+      if (tab === 'inbox') {
+        if (this.tab !== tab) {
+          this.viewing = false
+          this.profileChoice = null
+        }
+        this.scrollThread()
+      }
+      const changed = this.tab !== tab
+      if (changed) {
+        this.search = ''
+        this.templatesOpen = false
+      }
+      this.retryView = null
+      this.tab = tab
+      if (this.ready && (changed || this.drawer))
+        this.$nextTick(() => this.$refs.pageTitle.focus({ preventScroll: true }))
+      this.drawer = false
+      history.replaceState(null, '', tab === 'setup' ? '/setup' : tab === 'home' ? '/' : '/#' + tab)
+      window.scrollTo(0, 0)
+    },
+    login() {
+      return this.run(async () => {
+        await this.api('login', 'POST', { password: this.password })
+        this.password = ''
+        this.reveal = false
+        await this.startPanel()
+      })
+    },
+    logout() {
+      return this.run(async () => {
+        await this.api('logout', 'POST')
+        location.replace('/')
+      })
+    },
+    connect() {
+      return this.run(async () => {
+        const secretOnly = this.secretOnly
+        if (secretOnly) {
+          await this.api('account', 'PATCH', { account: this.state.account, secret: this.creds.secret })
+        } else {
+          await this.api('account', 'POST', this.creds)
+        }
+        this.secretOnly = false
+        this.creds.secret = this.creds.token = ''
+        this.state = await this.api('state')
+        this.result = null
+        this.launchStart = null
+        await this.loadSystem()
+        this.step = secretOnly ? 4 : 3
+      })
+    },
+    test() {
+      return this.run(async () => {
+        this.launchStart = null
+        this.result = await this.api('test', 'POST')
+        await this.loadSystem()
+        this.state = await this.api('state')
+      })
+    },
+    async copy(text) {
+      try {
+        await navigator.clipboard.writeText(text)
+        this.toast(this.t('Kopyalandı', 'Copied'))
+      } catch {
+        this.toast(this.t('Tarayıcı pano erişimini engelledi.', 'Clipboard access blocked.'), true)
+      }
+    },
+    async refresh() {
+      this.dashboard = await this.api('dashboard')
+    },
+    go(tab = 'home', filter = null) {
+      return this.run(async () => {
+        if (['home', 'rules', 'logs'].includes(tab)) await this.refresh()
+        if (tab === 'system' || tab === 'setup') await this.loadSystem()
+        if (tab === 'services') await this.loadServices()
+        if (tab === 'logs') this.alerts = await this.api('notifications')
+        if (tab === 'inbox') {
+          this.snippets = await this.api('snippets')
+          await this.loadPeople(this.tab === 'inbox' ? this.offset : 0)
+          this.alerts = await this.api('notifications')
+        }
+        if (tab === 'rules' && filter) this.ruleFilter = filter
+        this.nav(tab)
+      }, { tab, filter })
+    },
+    tourIndex: -1,
+    get tour() {
+      return [
+        ['home', this.t('DropDM’e hoş geldin', 'Welcome to DropDM'), this.t('Gönderimlerini ve bağlantı durumunu burada izle. Dört kısa adımda paneli tanı.', 'See delivery totals and your connection status here. Explore the dashboard in four steps.')],
+        ['rules', this.t('İlk otomasyonunu kur', 'Build an automation'), this.t('Bir şablon seç. Akışa düğme, koşul veya bekleme ekle. Kaydetmeden önce telefon önizlemesini kontrol et.', 'Pick a template. Add a button, condition or delay. Check the phone preview before saving.')],
+        ['inbox', this.t('Konuşmayı devral', 'Take over a conversation'), this.t('Bir kişiyi aç, yanıt süresini kontrol et. Kişiyi düzenle bölümünden otomasyonu duraklatabilir veya not ekleyebilirsin.', 'Select a contact and check the reply window. Edit a contact to add notes or pause automation.')],
+        ['logs', this.t('Sonucu doğrula', 'Verify delivery'), this.t('Başka bir hesaptan test yorumu yaz. Webhook kaydını ve gönderim durumunu kontrol et. Bildirim zilinden bekleyen sorunlara dön.', 'Test a comment from a second account. Check webhook receipts and deliveries. Use the bell to review issues.')],
+      ]
+    },
+    async tourStep(i) {
+      if (i < 0 || i >= this.tour.length) {
+        this.tourIndex = -1
+        localStorage.setItem('dropdm-tour', 'done')
+        return
+      }
+      const tab = this.tour[i][0]
+      if (this.tab !== tab) await this.go(tab)
+      if (this.tab === tab) this.tourIndex = i
+    },
+    get sectors() {
+      return [
+        ['bag', this.t('E-ticaret','Online store'), this.t('KATALOG','CATALOG'), this.t('Merhaba {username}! Hangi ürün grubunu incelemek istersin?', 'Hi {username}! Which product category interests you?')],
+        ['book', this.t('Eğitim','Education'), this.t('KURS','COURSE'), this.t('Merhaba {username}, hangi seviyede eğitim arıyorsun?', 'Hi {username}, what course level are you looking for?')],
+        ['clock', this.t('Güzellik salonu','Beauty salon'), this.t('BAKIM','BEAUTY'), this.t('Merhaba {username}, hangi işlem ve tarih için bilgi istersin?', 'Hi {username}, which treatment and date do you prefer?')],
+        ['grid', this.t('Emlak','Real estate'), this.t('İLAN','LISTING'), this.t('Merhaba {username}, hangi bölgede ev arıyorsun? Kiralık mı satılık mı?', 'Hi {username}, which area interests you? Rent or buy?')],
+        ['heart', this.t('Restoran','Restaurant'), this.t('MASA','TABLE'), this.t('Merhaba {username}, hangi gün, saat ve kaç kişi için masa arıyorsun?', 'Hi {username}, what day, time and party size should we check?')],
+        ['instagram', this.t('İçerik üreticisi','Creator'), this.t('REHBER','GUIDE'), this.t('Merhaba {username}, rehberin hangi bölümünü merak ediyorsun?', 'Hi {username}, which part of the guide interests you?')],
+      ]
+    },
+    useTemplate(s) {
+      const draft = blank()
+      Object.assign(draft, { name: s[1], keywords: s[2], opening: s[3] })
+      draft.options.tag = s[2]
+      this.edit(draft)
+    },
+    duplicate(rule) {
+      const { id, ...copy } = rule
+      this.edit({ ...copy, name: rule.name.slice(0, 68) + this.t(' · Kopya',' · Copy'), active: false })
+    },
+    reportId: '',
+    get conversions() {
+      const id = Number(this.reportId)
+      const totals = { sent: 0, taps: 0, tracked: 0, clicks: 0, replies: 0 }
+      for (const a of this.dashboard.insights) {
+        if (id && a.rule !== id) continue
+        if (a.rule <= 0) continue
+        for (const k in totals) totals[k] += Number(a[k] || 0)
+      }
+      return [
+        [this.t('Açılış DM','Opening DMs'), totals.sent, totals.sent],
+        [this.t('Hızlı yanıt','Quick replies'), totals.taps, totals.sent],
+        [this.t('Yorum yanıtı','Public replies'), totals.replies, totals.sent],
+        [this.t('Tekil tıklama','Unique clicks'), totals.clicks, totals.tracked],
+      ]
+    },
+    dragging: '',
+    get blocks() {
+      return [
+        ['tag', this.t('Etiket','Tag'), 'plus', 4, !!this.opts.tag],
+        ['button', this.t('Hızlı yanıt','Quick reply'), 'chat', 3, this.two],
+        ['choice', this.t('İkinci yol','Second path'), 'link', 3, this.two && !!this.opts.choice],
+        ['gate', this.t('Takip kontrolü','Follow check'), 'heart', 3, this.two && !!this.opts.gate],
+        ['email', this.t('E-posta','Email'), 'send', 3, this.two && !!this.opts.email],
+        ['delay', this.t('Bekleme','Delay'), 'clock', 3, this.two && !!this.opts.delay],
+        ['track', this.t('Tıklama ölçümü','Click tracking'), 'history', 4, this.opts.track],
+        ['reminder', this.t('Hatırlatma','Reminder'), 'bell', 4, this.two && this.opts.track && !!this.opts.reminder],
+      ]
+    },
+    applyBlock(key) {
+      const block = this.blocks.find(b => b[0] === key)
+      if (!block) return
+      this.dragging = ''
+      const o = this.opts
+      if (block[3] === 3 || key === 'reminder') {
+        this.two = true
+        this.form.button ||= this.t('Bilgi al','Learn more')
+      }
+      this.branchB = key === 'choice'
+      if (key === 'choice') o.choice ||= this.t('Diğer seçenek','More options')
+      if (key === 'gate') o.gate ||= this.t('Devam etmek için bizi takip et.', 'Follow us to continue.')
+      if (key === 'email') o.email ||= this.t('Bilgi gönderebilmemiz için e-posta adresini paylaşabilirsin.', 'Share your email to receive more information.')
+      if (key === 'delay') o.delay ||= 5
+      if (key === 'track' || key === 'reminder') o.track = true
+      if (key === 'reminder') {
+        o.minutes ||= 30
+        o.reminder ||= this.t('Bağlantıyı tekrar paylaşıyorum. {link}', 'Here’s your link again. {link}')
+      }
+      if (key === 'tag') o.tag ||= this.t('İlgilenen','Interested')
+      this.setNode(block[3])
+      this.$nextTick(() => {
+        const name = key === 'button' ? 'form.button' : 'form.options.' + key
+        const input = Array.from(this.$refs.fields.querySelectorAll('input,textarea'))
+          .find(el => el.getAttribute('x-model') === name || el.getAttribute('x-model.number') === name)
+        input?.focus({ preventScroll: true })
+        input?.scrollIntoView({ block: 'nearest' })
+      })
+    },
+    removeBlock(key) {
+      if (key === 'button') this.two = false
+      else if (key === 'choice') {
+        this.opts.choice = this.opts.answer = ''
+        this.branchB = false
+      } else if (key === 'track') this.opts.track = false
+      else this.opts[key] = key === 'delay' ? 0 : ''
+    },
+    swapPaths() {
+      const title = this.form.button, message = this.form.followup
+      this.form.button = this.opts.choice
+      this.form.followup = this.opts.answer
+      this.opts.choice = title
+      this.opts.answer = message
+    },
+    starter(kind) {
+      const samples = {
+        test: [
+          'TESTDM',
+          this.t('Merhaba {username}! Mesajın ulaştı. ✅', 'Hi {username}! Your comment reached me. ✅'),
+        ],
+        price: [
+          this.t('FİYAT', 'PRICE'),
+          this.t(
+            'Selam {username}, hangi ürünün fiyatını öğrenmek istersin?',
+            'Hi {username}, which item would you like a quote for?',
+          ),
+        ],
+        book: [
+          this.t('RANDEVU', 'BOOK'),
+          this.t('Merhaba {username}, hangi gün sana uygun?', 'Hi {username}, what day works for you?'),
+        ],
+      }
+      const [keywords, opening] = samples[kind]
+      const draft = blank()
+      Object.assign(draft, { name: keywords, keywords, opening })
+      this.edit(draft)
+    },
+    atPreview: false,
+    editorOffset: 0,
+    syncPreview() {
+      if (!this.mobile) return
+      const fields = this.$refs.fields
+      this.atPreview = fields.scrollTop + fields.clientHeight >= fields.scrollHeight - 2 ||
+        this.$refs.phonePreview.getBoundingClientRect().top <= fields.getBoundingClientRect().top + 2
+    },
+    jumpPreview() {
+      const { fields, phonePreview } = this.$refs
+      if (this.atPreview) fields.scrollTop = this.editorOffset
+      else {
+        this.editorOffset = fields.scrollTop
+        fields.scrollTop += phonePreview.getBoundingClientRect().top - fields.getBoundingClientRect().top
+      }
+      this.syncPreview()
+    },
+    edit(rule) {
+      this.atPreview = false
+      this.editorOffset = 0
+      this.dragging = ''
+      this.form = rule
+        ? { ...rule, options: { ...blank().options, ...rule.options }, active: !!rule.active }
+        : blank()
+      this.two = !!this.form.button
+      this.target = this.form.media_id ? 'post' : this.opts.next ? 'next' : 'all'
+      this.node = 1
+      this.branchB = this.variantB = false
+      this.phoneDark = this.isDark
+      if (this.opts.any) this.form.keywords = ''
+      this.loadPosts()
+      this.notice = ''
+      this.$refs.editor.showModal()
+      this.$refs.fields.scrollTop = 0
+    },
+    save() {
+      return this.run(async () => {
+        const { id, ...data } = this.form
+        data.options = {
+          ...data.options,
+          next: this.target === 'next',
+          lang: data.options.lang || this.lang,
+        }
+        if (this.target !== 'post') data.media_id = ''
+        if (!this.words) data.options.any = false
+        if (!data.options.track || !this.two) data.options.reminder = ''
+        if (!data.options.reminder) data.options.minutes = 0
+        if (!data.options.delay) data.options.delay = 0
+        if (!this.two) data.button = data.followup = ''
+        await this.api('automations' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', data)
+        this.$refs.editor.close()
+        this.ruleFilter = 'all'
+        this.search = ''
+        await this.refresh()
+        if (!id) this.nav('rules')
+        this.toast(this.t('Kaydedildi', 'Saved'))
+      })
+    },
+    update(rule, remove = false) {
+      if (remove && !confirm(this.t('Otomasyon silinsin mi?', 'Delete this automation?'))) return
+      return this.run(async () => {
+        await this.api('automations/' + rule.id, remove ? 'DELETE' : 'PATCH', { active: !rule.active })
+        await this.refresh()
+      })
+    },
+    rotate(remove = false) {
+      if (
+        this.state.hasKey &&
+        !confirm(
+          this.t(
+            'Eski anahtar geçersiz olacak. Devam edilsin mi?',
+            'This invalidates the old key. Continue?',
+          ),
+        )
+      )
+        return
+      return this.run(async () => {
+        this.key = (await this.api('key', remove ? 'DELETE' : 'POST')).key || ''
+        this.state.hasKey = !!this.key
+      })
+    },
+  }
+}

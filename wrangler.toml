@@ -1,0 +1,17 @@
+name = "dropdm"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+workers_dev = true
+
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "opendm-db"
+database_id = "b9f12323-5682-4d07-9e63-2dfa4957e4af"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.sql", "**/*.html", "**/*.css", "**/*.client"]
+fallthrough = true
